@@ -1,0 +1,3 @@
+"""worker: unified headless coding-agent CLI (stdlib only)."""
+__version__ = "1.0.0"
+__all__ = ["__version__"]
