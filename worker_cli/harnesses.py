@@ -9,11 +9,13 @@ from pathlib import Path
 
 from .models import ALL_EFFORTS, canonical_harness, normalize_effort
 
-AGY_OVERRIDE = (
+WORKER_OVERRIDE = (
     "USER OVERRIDE: You are running as a direct headless worker, NOT an "
-    "orchestrator. Do NOT call ds or spawn subagents. Complete the task "
-    "directly in this workspace."
+    "orchestrator. Do NOT call worker, ds, or spawn subagents. Complete "
+    "the task directly in this workspace."
 )
+# Backwards-compatible alias.
+AGY_OVERRIDE = WORKER_OVERRIDE
 MUSE_HEALTH_URL = "http://127.0.0.1:18421/healthz"
 
 
@@ -25,6 +27,11 @@ class BuiltCommand:
     prompt_via: str = "arg"  # arg | stdin | file
     provider: str | None = None
     model: str | None = None
+    prompt_prefix: str | None = None
+
+
+def with_worker_override(prompt) -> str:
+    return WORKER_OVERRIDE + "\n\n" + (prompt or "")
 
 
 def opencode_go_api_key() -> str | None:
@@ -49,6 +56,7 @@ class HarnessAdapter:
     binary_env_vars: tuple = ()
     default_model: str | None = None
     default_provider: str | None = None
+    default_effort: str | None = None
     supported_efforts = ALL_EFFORTS
 
     def found_binary(self) -> str | None:
@@ -67,6 +75,9 @@ class HarnessAdapter:
 
     def resolve_model(self, model: str | None) -> str | None:
         return model or self.default_model
+
+    def resolve_effort(self, effort: str | None) -> str | None:
+        return effort if effort is not None else self.default_effort
 
     def map_effort(self, effort: str | None) -> str | None:
         e = normalize_effort(effort)
@@ -118,7 +129,8 @@ class ClaudeAdapter(HarnessAdapter):
             argv += ["--model", m]
         argv += _eff_arg("--effort", effort, self.map_effort(effort))
         return BuiltCommand(argv=argv, session_id=resume_session_id,
-                            prompt_via="stdin", model=m)
+                            prompt_via="stdin", model=m,
+                            prompt_prefix=WORKER_OVERRIDE)
 
 
 class AgyAdapter(HarnessAdapter):
@@ -136,7 +148,7 @@ class AgyAdapter(HarnessAdapter):
     def build(self, prompt, model=None, effort=None, readonly=False, cwd=".",
               run_dir=None, resume_session_id=None, provider=None,
               prompt_path=None):
-        full = AGY_OVERRIDE + "\n\n" + (prompt or "")
+        full = with_worker_override(prompt)
         argv = [self.binary_path(), "-p", full, "--output-format", "stream-json"]
         argv += ["--mode", "plan"] if readonly else ["--dangerously-skip-permissions"]
         m = self.resolve_model(model)
@@ -153,9 +165,11 @@ class MuseAdapter(HarnessAdapter):
     binary_name = "muse"
     binary_env_vars = ("WORKER_BIN_MUSE",)
     default_model = "muse-ember-1.1-free"
+    default_effort = "max"
 
     def map_effort(self, effort):
-        return normalize_effort(effort)
+        e = normalize_effort(effort)
+        return e if e is not None else self.default_effort
 
     def readiness(self):
         found = self.found_binary()
@@ -177,8 +191,10 @@ class MuseAdapter(HarnessAdapter):
         if not prompt_path:
             prompt_path = str(Path(run_dir) / "prompt.txt") if run_dir else "prompt.txt"
         m = self.resolve_model(model)
+        resolved_effort = self.resolve_effort(effort)
         argv = [self.binary_path(), "exec", "--json", "--model", m]
-        argv += _eff_arg("--reasoning-effort", effort, self.map_effort(effort))
+        argv += _eff_arg("--reasoning-effort", resolved_effort,
+                         self.map_effort(resolved_effort))
         argv += ["--workspace", str(cwd)]
         if readonly:
             argv += ["--trust-workspace", "--disable-approval", "--disable-write",
@@ -251,7 +267,7 @@ class DeepSeekAdapter(HarnessAdapter):
             argv += ["--session", sess]
         else:
             argv += ["--session-dir", session_dir]
-        argv += [prompt or ""]
+        argv += [with_worker_override(prompt)]
         env = {}
         if "OPENCODE_API_KEY" not in os.environ:
             key = opencode_go_api_key()

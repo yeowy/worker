@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from worker_cli.harnesses import AGY_OVERRIDE, get_adapter
+from worker_cli.harnesses import AGY_OVERRIDE, WORKER_OVERRIDE, get_adapter
 from worker_cli.models import ALL_EFFORTS
 
 
@@ -53,6 +53,16 @@ class ClaudeTest(unittest.TestCase):
         b = self.ad.build("x", resume_session_id="sess-9")
         self.assertTrue(has_pair(b.argv, "--resume", "sess-9"))
 
+    def test_worker_override(self):
+        b = self.ad.build("hello prompt")
+        self.assertEqual(b.prompt_via, "stdin")
+        self.assertEqual(b.prompt_prefix, WORKER_OVERRIDE)
+        self.assertTrue(b.prompt_prefix.startswith("USER OVERRIDE:"))
+        self.assertIn("Do NOT call worker, ds, or spawn subagents.",
+                      b.prompt_prefix)
+        # Prompt itself is not in argv for stdin delivery.
+        self.assertNotIn("hello prompt", b.argv)
+
 
 class AgyTest(unittest.TestCase):
     def setUp(self):
@@ -61,6 +71,8 @@ class AgyTest(unittest.TestCase):
     def test_default_model_and_override(self):
         b = self.ad.build("do the thing")
         self.assertTrue(has_pair(b.argv, "--model", "gemini-4-neon"))
+        self.assertIs(AGY_OVERRIDE, WORKER_OVERRIDE)
+        self.assertTrue(b.argv[2].startswith(WORKER_OVERRIDE), b.argv[2])
         self.assertTrue(b.argv[2].startswith(AGY_OVERRIDE), b.argv[2])
         self.assertIn("do the thing", b.argv[2])
         self.assertIn("--dangerously-skip-permissions", b.argv)
@@ -80,7 +92,7 @@ class AgyTest(unittest.TestCase):
         self.assertNotIn("--dangerously-skip-permissions", b.argv)
         self.assertTrue(has_pair(b.argv, "--resume", "conv-3"))
         # Override prefix is always present, even on resume.
-        self.assertTrue(b.argv[2].startswith(AGY_OVERRIDE))
+        self.assertTrue(b.argv[2].startswith(WORKER_OVERRIDE))
 
 
 class MuseTest(unittest.TestCase):
@@ -92,6 +104,7 @@ class MuseTest(unittest.TestCase):
         self.assertEqual(b.argv[1], "exec")
         self.assertIn("--json", b.argv)
         self.assertTrue(has_pair(b.argv, "--model", "muse-ember-1.1-free"))
+        self.assertTrue(has_pair(b.argv, "--reasoning-effort", "max"))
         self.assertIn("--yolo", b.argv)
         self.assertIn("--disable-request-user-input", b.argv)
         self.assertIn("--no-foreign-personal-context", b.argv)
@@ -107,6 +120,13 @@ class MuseTest(unittest.TestCase):
                 b = self.ad.build("x", model="m2", effort=eff, cwd=".")
                 self.assertTrue(has_pair(b.argv, "--reasoning-effort", eff), b.argv)
                 self.assertTrue(has_pair(b.argv, "--model", "m2"))
+
+    def test_default_effort_max_and_explicit_override(self):
+        self.assertEqual(self.ad.resolve_effort(None), "max")
+        self.assertEqual(self.ad.map_effort(None), "max")
+        b = self.ad.build("x", effort="low", cwd=".")
+        self.assertTrue(has_pair(b.argv, "--reasoning-effort", "low"), b.argv)
+        self.assertEqual(self.ad.resolve_effort("high"), "high")
 
     def test_readonly(self):
         b = self.ad.build("x", readonly=True, cwd=".")
@@ -135,8 +155,14 @@ class DeepSeekTest(unittest.TestCase):
         self.assertTrue(has_pair(b.argv, "--provider", "opencode-go"))
         self.assertTrue(has_pair(b.argv, "--model", "deepseek-v4.1-flash"))
         self.assertTrue(has_pair(b.argv, "--session-dir", "/tmp/r1/pi-sessions"))
-        self.assertEqual(b.argv[-1], "hello")
+        self.assertTrue(b.argv[-1].startswith(WORKER_OVERRIDE), b.argv[-1])
+        self.assertIn("hello", b.argv[-1])
         self.assertNotIn("--thinking", b.argv)
+
+    def test_worker_override_via_pi_alias(self):
+        b = get_adapter("pi").build("hello pi", run_dir="/tmp/r2")
+        self.assertTrue(b.argv[-1].startswith(WORKER_OVERRIDE), b.argv[-1])
+        self.assertTrue(b.argv[-1].endswith("hello pi"), b.argv[-1])
 
     def test_provider_model_split(self):
         b = self.ad.build("x", model="opencode/deepseek-v4.1-flash-free")
@@ -230,6 +256,64 @@ class CodexTest(unittest.TestCase):
         self.assertEqual(b.argv[1:4], ["exec", "resume", "thr-7"])
         self.assertIn("--full-auto", b.argv)
         self.assertEqual(b.argv[-1], "-")
+
+
+class ClaudeRunnerStdinOverrideTest(unittest.TestCase):
+    def test_runner_prepends_worker_override_to_stdin(self):
+        from worker_cli.models import RunMeta
+        from worker_cli.runner import execute
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "ws"
+            ws.mkdir()
+            capture = base / "stdin.txt"
+            fake = base / "fake-claude"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "data = sys.stdin.read()\n"
+                "open(os.environ['FAKE_CAPTURE'], 'w').write(data)\n"
+                "print('{\"type\": \"system\", \"subtype\": \"init\", "
+                "\"session_id\": \"s1\"}', flush=True)\n",
+                encoding="utf-8")
+            fake.chmod(0o755)
+            env = {
+                "WORKER_STATE_DIR": str(base / "state"),
+                "WORKER_BIN_CLAUDE": str(fake),
+                "FAKE_CAPTURE": str(capture),
+            }
+            meta = RunMeta(name="ovr1", harness="claude",
+                           workspace=str(ws), round=1)
+            with mock.patch.dict(os.environ, env):
+                done = execute(meta, prompt="do the thing")
+            self.assertEqual(done["state"], "ok", done)
+            sent = capture.read_text(encoding="utf-8")
+            self.assertTrue(sent.startswith(WORKER_OVERRIDE), sent)
+            self.assertTrue(sent.endswith("do the thing"), sent)
+
+
+class CliDefaultsTest(unittest.TestCase):
+    def test_run_and_start_default_to_muse(self):
+        from worker_cli.cli import build_parser
+        for argv in (["run", "hi"], ["start", "nm", "hi"]):
+            with self.subTest(argv=argv):
+                args = build_parser().parse_args(argv)
+                self.assertEqual(args.harness, "muse")
+                self.assertIsNone(args.effort)
+                self.assertIsNone(args.model)
+
+    def test_explicit_overrides_parse(self):
+        from worker_cli.cli import build_parser
+        args = build_parser().parse_args(
+            ["run", "-H", "claude", "-m", "sonnet-1", "-e", "high", "hi"])
+        self.assertEqual((args.harness, args.model, args.effort),
+                         ("claude", "sonnet-1", "high"))
+
+    def test_non_muse_adapters_have_no_default_effort(self):
+        for name in ("claude", "agy", "deepseek", "codex"):
+            with self.subTest(harness=name):
+                self.assertIsNone(get_adapter(name).resolve_effort(None))
 
 
 class BinaryOverrideTest(unittest.TestCase):

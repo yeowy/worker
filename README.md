@@ -21,7 +21,10 @@ Binary paths can be overridden with `WORKER_BIN_CLAUDE`, `WORKER_BIN_AGY`,
 ## Quick start
 
 ```sh
-# Foreground run with verification
+# Foreground run with verification (defaults: muse + muse-ember-1.1-free + max effort)
+worker run -v "python3 -m pytest -q" "Fix the failing parser test"
+
+# Explicit overrides still work
 worker run -H muse -m muse-ember-1.1-free -e high \
   -v "python3 -m pytest -q" "Fix the failing parser test"
 
@@ -53,9 +56,9 @@ worker land fix-parser        # apply worktree changes back to main tree
 
 ### `run` / `start` options
 
-- `-H, --harness <claude|agy|muse|deepseek|pi|codex>` (required; `pi` aliases `deepseek`)
-- `-m, --model <model>` (harness default if omitted)
-- `-e, --effort <none|minimal|low|medium|high|xhigh|max|ultra>`, normalized per harness
+- `-H, --harness <claude|agy|muse|deepseek|pi|codex>` (default `muse`; `pi` aliases `deepseek`)
+- `-m, --model <model>` (harness default if omitted; `muse-ember-1.1-free` for `muse`)
+- `-e, --effort <none|minimal|low|medium|high|xhigh|max|ultra>`, normalized per harness (default `max` for `muse` when omitted; omitted for other harnesses)
 - `-C, --dir <path>` target directory (default cwd)
 - `-w, --worktree <name>` create/reuse `<repo>/.ds-worktrees/<name>` on branch `ds/<name>`
 - `--from <ref>` base ref for new worktrees (default `HEAD`)
@@ -84,7 +87,7 @@ worker run --dry-run -H pi -m opencode/deepseek-v4.1-flash-free "test"  # splits
 |---|---|---|---|---|
 | `claude` | `claude` | CLI default | stdin | `--dangerously-skip-permissions`, or plan mode + `Read,Glob,Grep` when `--readonly` |
 | `agy` | `agy` | `gemini-4-neon` | `-p <prompt>` arg | Always prepends a direct-worker override so agent CLIs don't act as orchestrators or spawn subagents |
-| `muse` | `muse` | `muse-ember-1.1-free` | `--prompt-file` | Pre-generated `--session-id` so resume works; `--no-foreign-personal-context` always |
+| `muse` | `muse` | `muse-ember-1.1-free` | `--prompt-file` | Default harness; default effort `max`; pre-generated `--session-id` so resume works; `--no-foreign-personal-context` always |
 | `deepseek` / `pi` | `pi` | `deepseek-v4.1-flash` via `opencode-go` | positional arg | `--session-dir <run>/pi-sessions`; a model like `opencode/<model>` auto-splits provider/model |
 | `codex` | `codex` | CLI default | stdin (`-`) | Effort via `-c model_reasoning_effort="…"` |
 
@@ -98,8 +101,9 @@ Accepted everywhere: `none|minimal|low|medium|high|xhigh|max|ultra`. Mapping:
 - **deepseek/pi**: `none`→`off` (`--thinking`), `ultra`→`max`, else identity.
 - **codex**: `none`→omit, `ultra`→`max`, else identity.
 
-Omitting `-e` entirely omits the flag (except agy/pi defaults still apply
-via their own model selection).
+Omitting `-e` defaults to `max` for `muse` (so `worker run "..."` and
+`worker start <name> ...` use muse + `muse-ember-1.1-free` + `max` effort).
+For other harnesses omitting `-e` entirely omits the flag.
 
 ### OpenCode / Muse notes
 

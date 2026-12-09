@@ -159,6 +159,41 @@ class LifecycleTest(unittest.TestCase):
         human = self.cli("summary", "vpass")
         self.assertIn("PASS", human.stdout)
 
+    def test_run_defaults_to_muse_max(self):
+        r = self.cli("run", "--name", "defrun", "say hello")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        s = self.summary_json("defrun")
+        self.assertEqual(s["harness"], "muse")
+        self.assertEqual(s["model"], "muse-ember-1.1-free")
+        self.assertEqual(s["effort"], "max")
+        self.assertIn("hello from fake muse", s["final_text"])
+
+    def test_start_defaults_to_muse_max(self):
+        r = self.cli("start", "defstart", "hello detached")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        w = self.cli("wait", "defstart", "--poll", "0.2")
+        self.assertEqual(w.returncode, 0, w.stderr + w.stdout)
+        s = self.summary_json("defstart")
+        self.assertEqual(s["harness"], "muse")
+        self.assertEqual(s["model"], "muse-ember-1.1-free")
+        self.assertEqual(s["effort"], "max")
+
+    def test_explicit_overrides_still_work(self):
+        r = self.cli("run", "-H", "muse", "-m", "custom-model", "-e", "low",
+                     "--name", "defexp", "say hello")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        s = self.summary_json("defexp")
+        self.assertEqual(s["harness"], "muse")
+        self.assertEqual(s["model"], "custom-model")
+        self.assertEqual(s["effort"], "low")
+
+    def test_non_muse_without_effort_keeps_none(self):
+        r = self.cli("run", "-H", "claude", "--name", "defclaude", "say hello")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        s = self.summary_json("defclaude")
+        self.assertEqual(s["harness"], "claude")
+        self.assertIsNone(s["effort"])
+
     def test_foreground_verify_fail(self):
         r = self.cli("run", "-H", "claude", "--name", "vfail",
                      "-v", "false", "say hello")

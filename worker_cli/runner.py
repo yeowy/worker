@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -120,7 +121,14 @@ def execute(meta, prompt=None, control=None, install_signals=False,
                     pass
         stdin_arg = subprocess.DEVNULL
         if built.prompt_via == "stdin":
-            stdin_file = open(prompt_file, "rb")
+            prefix = getattr(built, "prompt_prefix", None)
+            if prefix:
+                text = prefix + "\n\n" + (prompt or "")
+                stdin_file = tempfile.TemporaryFile()
+                stdin_file.write(text.encode("utf-8"))
+                stdin_file.seek(0)
+            else:
+                stdin_file = open(prompt_file, "rb")
             stdin_arg = stdin_file
         timed_out = False
         kill_reason = None

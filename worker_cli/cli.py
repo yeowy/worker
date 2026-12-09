@@ -30,7 +30,7 @@ class WorkerError(Exception):
 
 
 def _add_run_options(p, for_start=False):
-    p.add_argument("-H", "--harness", required=True, choices=HARNESS_CHOICES)
+    p.add_argument("-H", "--harness", default="muse", choices=HARNESS_CHOICES)
     p.add_argument("-m", "--model", default=None)
     p.add_argument("-e", "--effort", default=None, choices=ALL_EFFORTS)
     p.add_argument("-C", "--dir", default=None, dest="dir")
@@ -205,7 +205,7 @@ def _result_exit_code(done) -> int:
 
 
 def cmd_run(args, force_detach=False, forced_name=None, force_worktree=None):
-    harness_display = (args.harness or "").strip().lower()
+    harness_display = (getattr(args, "harness", None) or "muse").strip().lower()
     canonical = canonical_harness(harness_display)
     try:
         adapter = get_adapter(canonical)
@@ -256,6 +256,12 @@ def cmd_run(args, force_detach=False, forced_name=None, force_worktree=None):
         model = adapter.resolve_model(getattr(args, "model", None))
         provider = getattr(args, "provider", None) if canonical == "deepseek" else None
     effort = getattr(args, "effort", None)
+    # Muse defaults to max effort when omitted; other harnesses keep None.
+    resolve_effort = getattr(adapter, "resolve_effort", None)
+    if resolve_effort is not None:
+        effort = resolve_effort(effort)
+    elif canonical == "muse" and effort is None:
+        effort = "max"
     rd = state.run_dir(name)
     if args.dry_run:
         built = adapter.build(
