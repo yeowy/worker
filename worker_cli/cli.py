@@ -12,8 +12,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import runner, state
-from .harnesses import all_adapters, get_adapter
+from . import runner, state, steer
+from .harnesses import MUSE_MSP_ENV, all_adapters, get_adapter, muse_msp_enabled
 from .models import ALL_EFFORTS, canonical_harness
 from .worktree import (
     create_worktree, drop_worktree, land_worktree, main_repo_root,
@@ -81,6 +81,7 @@ def build_parser():
     p.add_argument("name")
     p.add_argument("-n", type=int, default=25)
     p.add_argument("--follow", action="store_true")
+    p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("logs")
     p.add_argument("name")
@@ -109,6 +110,22 @@ def build_parser():
     p = sub.add_parser("drop")
     p.add_argument("name")
     p.add_argument("-C", "--dir", default=None, dest="dir")
+
+    p = sub.add_parser("steer")
+    p.add_argument("name")
+    p.add_argument("--mode", default="auto",
+                   choices=["auto", "mid-turn", "next-round"])
+    p.add_argument("--ttl", type=float, default=None)
+    p.add_argument("-f", "--file", default=None, dest="file")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("message", nargs="*")
+
+    p = sub.add_parser("inbox")
+    p.add_argument("name")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--all", action="store_true")
+    group.add_argument("--clear", action="store_true")
+    p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("harnesses")
     p.add_argument("--json", action="store_true")
@@ -254,7 +271,8 @@ def cmd_run(args, force_detach=False, forced_name=None, force_worktree=None):
             getattr(args, "model", None), getattr(args, "provider", None))
     else:
         model = adapter.resolve_model(getattr(args, "model", None))
-        provider = getattr(args, "provider", None) if canonical == "deepseek" else None
+        provider = getattr(args, "provider", None) if canonical in (
+            "deepseek", "muse") else None
     effort = getattr(args, "effort", None)
     # Muse defaults to max effort when omitted; other harnesses keep None.
     resolve_effort = getattr(adapter, "resolve_effort", None)
@@ -284,7 +302,11 @@ def cmd_run(args, force_detach=False, forced_name=None, force_worktree=None):
         readonly=bool(getattr(args, "readonly", False)), state="running",
         verify_cmd=getattr(args, "verify", None),
         timeout=getattr(args, "timeout", None),
-        no_repo_rules=bool(getattr(args, "no_repo_rules", False)), round=1)
+        no_repo_rules=bool(getattr(args, "no_repo_rules", False)), round=1,
+        schema_version=2,
+        steer_transport=("msp_stdio" if canonical == "muse"
+                         and muse_msp_enabled()
+                         else getattr(adapter, "steer_transport", None)))
     detach = bool(getattr(args, "detach", False)) or force_detach
     lock = None
     if not meta.readonly:
@@ -383,8 +405,57 @@ def cmd_summary(args):
     return 0
 
 
+def _emit_event_json(e):
+    print(json.dumps(e.to_jsonl_dict(), ensure_ascii=False), flush=True)
+
+
+def _watch_json(args, meta):
+    """WP1: NDJSON watch over run-NN.events.jsonl (raw fallback for legacy).
+
+    --follow tails incrementally by per-file byte offset instead of
+    re-reading and re-parsing every round from byte 0.
+    """
+    rd = state.run_dir(args.name)
+    if not args.follow:
+        events = state.collect_normalized_events(meta)
+        events = events[-args.n:] if args.n else []
+        for e in events:
+            _emit_event_json(e)
+        return 0
+    offsets = {}
+    events, offsets = state.tail_events(meta, offsets)
+    for e in (events[-args.n:] if args.n else []):
+        _emit_event_json(e)
+    dead_since = None
+    while True:
+        cur = state.load_meta(args.name) or meta
+        new, offsets = state.tail_events(cur, offsets)
+        for e in new:
+            _emit_event_json(e)
+        if state.read_done(rd):
+            new, offsets = state.tail_events(cur, offsets)
+            for e in new:
+                _emit_event_json(e)
+            break
+        pid = cur.pid
+        if pid and not state.pid_alive(pid):
+            if dead_since is None:
+                dead_since = time.time()
+            elif time.time() - dead_since >= 1.0:
+                new, offsets = state.tail_events(cur, offsets)
+                for e in new:
+                    _emit_event_json(e)
+                break
+        elif pid:
+            dead_since = None
+        time.sleep(0.3)
+    return 0
+
+
 def cmd_watch(args):
     meta = _load_or_error(args.name)
+    if getattr(args, "json", False):
+        return _watch_json(args, meta)
     rd = state.run_dir(args.name)
     if not args.follow:
         for line in state.format_watch_lines(meta, args.n):
@@ -567,6 +638,11 @@ def cmd_stop(args):
     if done and done.get("state") in _TS:
         print(f"[worker] stopped {args.name}")
         return 0
+    # _exec died hard without cancelling: do it here (WP3 lifecycle).
+    try:
+        steer.cancel_pending(rd, reason="run_stopped")
+    except Exception:
+        pass
     now = time.time()
     started = meta.started_at or meta.created_at or now
     agent_rc = done.get("agent_rc") if done and done.get("agent_rc") is not None else -signal.SIGTERM
@@ -623,10 +699,107 @@ def cmd_drop(args):
     return 0
 
 
+def _validated_run_name(name):
+    try:
+        return validate_name(name)
+    except ValueError as e:
+        raise WorkerError(str(e), code=2) from None
+
+
+def cmd_steer(args):
+    """WP2: enqueue a lock-free steer. Exit 1 terminal/unknown, 2 invalid
+    input or full queue, 3 unsupported explicit mode (spec C.2)."""
+    name = _validated_run_name(args.name)
+    meta = _load_or_error(name)
+    rd = state.run_dir(name)
+    from .models import TERMINAL_STATES
+
+    eff = state.effective_state(meta, state.read_done(rd))
+    if eff in TERMINAL_STATES:
+        raise WorkerError(
+            f"run '{name}' already finished (state={eff}); "
+            f"use 'worker resume {name} ...' to start a new round", code=1)
+    text = _read_prompt(list(getattr(args, "message", []) or []),
+                        getattr(args, "file", None))
+    ttl = getattr(args, "ttl", None)
+    if ttl is None:
+        ttl = steer.DEFAULT_STEER_TTL
+    try:
+        msg = steer.enqueue_steer(
+            rd, text, mode=getattr(args, "mode", "auto"), ttl=ttl,
+            harness=meta.harness,
+            legacy=(meta.schema_version or 1) < 2)
+    except steer.SteerError as e:
+        raise WorkerError(str(e), code=e.code) from None
+    # WP3 wakeup: signal the _exec supervisor (never the agent pid,
+    # never ourselves); its handler only sets a wake flag and the
+    # runner drains solely at the round boundary.
+    supervisor = meta.pid
+    if supervisor and supervisor != meta.agent_pid:
+        steer.notify_runner(supervisor)
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "id": msg.id, "seq": msg.seq, "name": name,
+            "harness": meta.harness, "delivery_mode": msg.delivery_mode,
+            "status": "queued", "queued_at": msg.queued_at,
+            "expires_at": msg.expires_at,
+            "pending_count": msg.pending_count}, indent=2))
+    else:
+        print(f"[worker] queued steer #{msg.seq:06d} ({msg.id}) for {name} "
+              f"mode={msg.delivery_mode} pending={msg.pending_count}")
+    return 0
+
+
+def cmd_inbox(args):
+    """WP2: list pending (or all) steers, or --clear pending ones."""
+    name = _validated_run_name(args.name)
+    _load_or_error(name)
+    rd = state.run_dir(name)
+    if getattr(args, "clear", False):
+        try:
+            cleared = steer.cancel_pending(rd, reason="inbox_clear")
+        except steer.SteerError as e:
+            raise WorkerError(str(e), code=e.code) from None
+        counts = steer.summarize_steers(rd)
+        if getattr(args, "json", False):
+            print(json.dumps({
+                "name": name, "cleared": cleared,
+                "pending_count": counts["steers_pending"],
+                "steers_pending": counts["steers_pending"],
+                "steers_delivered": counts["steers_delivered"]}, indent=2))
+        else:
+            print(f"[worker] cleared {cleared} pending steer(s) for {name}")
+        return 0
+    items = steer.list_steers(rd, include_done=bool(getattr(args, "all", False)))
+    counts = steer.summarize_steers(rd)
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "name": name, "pending_count": counts["steers_pending"],
+            "steers_pending": counts["steers_pending"],
+            "steers_delivered": counts["steers_delivered"],
+            "count": len(items), "steers": items}, indent=2))
+        return 0
+    print(f"[worker] inbox {name}: {counts['steers_pending']} pending, "
+          f"{counts['steers_delivered']} delivered")
+    for item in items:
+        seq = item.get("seq")
+        label = f"#{seq:06d}" if isinstance(seq, int) else "#------"
+        snippet = " ".join(str(item.get("text") or "").split())[:120]
+        print(f"{label} {item.get('id') or '-'} {item.get('status') or '-'} "
+              f"{item.get('delivery_mode') or '-'}: {snippet}".rstrip())
+    return 0
+
+
 def cmd_harnesses(args):
     rows = []
     for ad in all_adapters():
         ready, status, binary = ad.readiness()
+        # WP5: Muse reports effective (env-aware) flags; with streaming
+        # off these are exactly the historical exec-mode values.
+        eff_cap = getattr(ad, "effective_steer_capability", None)
+        eff_tr = getattr(ad, "effective_steer_transport", None)
+        eff_ack = getattr(ad, "effective_supports_steer_ack", None)
+        eff_fid = getattr(ad, "effective_live_event_fidelity", None)
         row = {
             "name": ad.name, "aliases": list(ad.aliases),
             "binary": binary, "binary_name": ad.binary_name,
@@ -634,7 +807,22 @@ def cmd_harnesses(args):
             "default_provider": ad.default_provider,
             "efforts": list(ad.supported_efforts),
             "ready": ready, "status": status,
+            "steer_capability": (eff_cap() if callable(eff_cap)
+                                 else getattr(ad, "steer_capability", "between_round")),
+            "steer_transport": (eff_tr() if callable(eff_tr)
+                                else getattr(ad, "steer_transport", "next_round_resume")),
+            "supports_steer_ack": bool(eff_ack() if callable(eff_ack)
+                                       else getattr(ad, "supports_steer_ack", False)),
+            "live_event_fidelity": (eff_fid() if callable(eff_fid)
+                                    else getattr(ad, "live_event_fidelity", "terse")),
         }
+        if ad.name == "muse":
+            row["streaming_mode"] = muse_msp_enabled()
+            row["streaming_env"] = MUSE_MSP_ENV
+            row["streaming_steer_capability"] = "mid_turn"
+            row["streaming_steer_transport"] = "msp_stdio"
+            row["streaming_supports_steer_ack"] = True
+            row["streaming_live_event_fidelity"] = "rich"
         rows.append(row)
     if args.json:
         print(json.dumps(rows, indent=2))
@@ -654,6 +842,7 @@ _DISPATCH = {
     "summary": cmd_summary, "watch": cmd_watch, "logs": cmd_logs,
     "resume": cmd_resume, "stop": cmd_stop, "land": cmd_land,
     "drop": cmd_drop, "harnesses": cmd_harnesses,
+    "steer": cmd_steer, "inbox": cmd_inbox,
 }
 
 

@@ -35,6 +35,11 @@ def main(argv=None) -> int:
         signal.signal(signal.SIGINT, _handler)
     except (ValueError, OSError):
         pass
+    # WP3 wakeup: SIGUSR1 only sets control["steer_wake"]; the runner
+    # poll loop re-checks the inbox and drains solely at a round
+    # boundary, so the signal is safe at any time and cannot
+    # double-drain. No-op on platforms without SIGUSR1.
+    runner.install_wakeup_handler(control)
 
     lock = None
     if not meta.readonly:

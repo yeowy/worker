@@ -9,7 +9,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .events import format_event, parse_text, summarize_events
+from .events import format_event, parse_line, parse_text, read_events_file, summarize_events
 from .models import TERMINAL_STATES, RunMeta, RunSummary
 
 
@@ -42,6 +42,26 @@ def ensure_run_dir(name: str) -> Path:
 
 def meta_path_for(rd: Path) -> Path:
     return Path(rd) / "meta.json"
+
+
+def inbox_path_for(rd) -> Path:
+    """WP2 inbox dir (see worker_cli.steer). Read paths never create it."""
+    from .steer import inbox_dir
+
+    return inbox_dir(rd)
+
+
+def steers_path_for(rd) -> Path:
+    """WP2 steers.jsonl lifecycle log path (see worker_cli.steer)."""
+    from .steer import steers_log_path
+
+    return steers_log_path(rd)
+
+
+def steer_counts_for(rd) -> dict:
+    from .steer import summarize_steers
+
+    return summarize_steers(rd)
 
 
 def save_meta(meta: RunMeta, rd: Path | None = None) -> Path:
@@ -191,7 +211,11 @@ def round_files(rd, stem="run-", suffix=".jsonl"):
     rd = Path(rd)
     if not rd.is_dir():
         return []
-    return sorted(rd.glob(f"{stem}*{suffix}"))
+    files = sorted(rd.glob(f"{stem}*{suffix}"))
+    if suffix == ".jsonl":
+        # WP1: run-NN.events.jsonl is the normalized stream, not raw output.
+        files = [p for p in files if not p.name.endswith(".events.jsonl")]
+    return files
 
 
 def collect_events(meta: RunMeta) -> list:
@@ -214,6 +238,121 @@ def collect_events_for_round(meta: RunMeta, rnd: int) -> list:
         return parse_text(meta.harness, p.read_text(encoding="utf-8", errors="ignore"))
     except OSError:
         return []
+
+
+def events_path_for(rd, rnd) -> Path:
+    return Path(rd) / f"run-{int(rnd):02d}.events.jsonl"
+
+
+def _round_numbers(rd) -> list:
+    rd = Path(rd)
+    rounds = set()
+    if not rd.is_dir():
+        return []
+    for p in list(rd.glob("run-*.events.jsonl")) + list(rd.glob("run-*.jsonl")):
+        stem = p.name[len("run-"):]
+        num = stem.split(".")[0]
+        try:
+            rounds.add(int(num))
+        except ValueError:
+            continue
+    return sorted(rounds)
+
+
+def _stamp_fallback(events, meta, rnd, seq_base=0):
+    for i, e in enumerate(events):
+        if e.round is None:
+            e.round = rnd
+        if not e.harness:
+            e.harness = meta.harness
+        if e.seq is None:
+            e.seq = seq_base + i + 1
+    return seq_base + len(events)
+
+
+def collect_normalized_events(meta: RunMeta) -> list:
+    """Prefer run-NN.events.jsonl per round; fall back to parsing raw."""
+    rd = run_dir(meta.name)
+    out = []
+    for rnd in _round_numbers(rd):
+        ep = events_path_for(rd, rnd)
+        if ep.is_file():
+            evs, _ = read_events_file(ep, 0)
+            out.extend(evs)
+            continue
+        rp = rd / f"run-{rnd:02d}.jsonl"
+        if rp.is_file():
+            try:
+                evs = parse_text(meta.harness,
+                                 rp.read_text(encoding="utf-8", errors="ignore"))
+            except OSError:
+                continue
+            _stamp_fallback(evs, meta, rnd)
+            out.extend(evs)
+    return out
+
+
+def _tail_raw_file(path, harness, offset=0):
+    """Complete-lines-only incremental parse of a raw run-NN.jsonl."""
+    p = Path(path)
+    if not p.is_file():
+        return [], 0
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return [], 0
+    if offset is None or offset < 0 or offset > size:
+        offset = 0
+    try:
+        with open(p, "rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        return [], offset
+    if not data:
+        return [], offset
+    complete = data.split(b"\n")[:-1]
+    consumed = sum(len(line) + 1 for line in complete)
+    events = []
+    pos = offset
+    for raw in complete:
+        for e in parse_line(harness, raw.decode("utf-8", "replace")):
+            if e.raw_offset is None:
+                e.raw_offset = pos
+            events.append(e)
+        pos += len(raw) + 1
+    return events, offset + consumed
+
+
+def tail_events(meta: RunMeta, offsets=None):
+    """Return (new_events, offsets) since the per-file byte offsets.
+
+    offsets maps str(path) -> byte offset (plus str(path)+'#seq' counters
+    for legacy raw fallback). Rotated/truncated files reset to 0 inside
+    the readers. Legacy rounds without events.jsonl tail the raw file.
+    """
+    if offsets is None:
+        offsets = {}
+    rd = run_dir(meta.name)
+    out = []
+    for rnd in _round_numbers(rd):
+        ep = events_path_for(rd, rnd)
+        if ep.is_file():
+            key = str(ep)
+            evs, new_off = read_events_file(ep, offsets.get(key, 0))
+            offsets[key] = new_off
+            out.extend(evs)
+            continue
+        rp = rd / f"run-{rnd:02d}.jsonl"
+        if rp.is_file():
+            key = str(rp)
+            evs, new_off = _tail_raw_file(rp, meta.harness, offsets.get(key, 0))
+            offsets[key] = new_off
+            seq_key = key + "#seq"
+            _stamp_fallback(evs, meta, rnd, offsets.get(seq_key, 0))
+            offsets[seq_key] = evs[-1].seq if evs else offsets.get(seq_key, 0)
+            out.extend(evs)
+    return out, offsets
 
 
 def format_elapsed(seconds) -> str:
@@ -268,6 +407,7 @@ def build_summary(meta: RunMeta) -> RunSummary:
     session_id = meta.session_id or agg.get("session_id")
     if done and done.get("session_id"):
         session_id = done["session_id"]
+    counts = steer_counts_for(rd)
     return RunSummary(
         name=meta.name, harness=meta.harness, model=meta.model,
         effort=meta.effort, provider=meta.provider, workspace=meta.workspace,
@@ -275,7 +415,10 @@ def build_summary(meta: RunMeta) -> RunSummary:
         elapsed=elapsed_for(meta, done), tool_calls=agg["tool_calls"],
         errors=agg["errors"], usage=agg.get("usage"), agent_rc=agent_rc,
         verify_rc=verify_rc, changed_files=changed_files_for(meta.workspace),
-        final_text=agg.get("final_text") or "", pid=meta.pid, round=meta.round)
+        final_text=agg.get("final_text") or "", pid=meta.pid, round=meta.round,
+        steers_delivered=counts["steers_delivered"],
+        steers_pending=counts["steers_pending"],
+        steer_note=str(done.get("steer_note") or "") if done else "")
 
 
 def ps_rows() -> list:
@@ -285,6 +428,17 @@ def ps_rows() -> list:
         st = effective_state(meta, done)
         agg = summarize_events(collect_events(meta))
         el = elapsed_for(meta, done)
+        counts = steer_counts_for(run_dir(meta.name))
+        capability = None
+        try:
+            from .harnesses import get_adapter
+
+            if getattr(meta, "steer_transport", None) == "msp_stdio":
+                capability = "mid_turn"  # WP5 run started in MSP mode
+            else:
+                capability = get_adapter(meta.harness).steer_capability
+        except Exception:
+            capability = None
         rows.append({
             "name": meta.name, "harness": meta.harness,
             "model": meta.model or "-", "effort": meta.effort or "-",
@@ -293,6 +447,9 @@ def ps_rows() -> list:
             "tool_calls": agg["tool_calls"], "errors": agg["errors"],
             "worktree": meta.worktree or "-", "workspace": meta.workspace,
             "pid": meta.pid, "session_id": meta.session_id,
+            "pending_steers": counts["steers_pending"],
+            "steers_delivered": counts["steers_delivered"],
+            "steer_capability": capability,
             "_sort": (meta.finished_at or meta.started_at or meta.created_at or 0),
             "_running": 0 if st == "running" else 1,
         })
@@ -320,6 +477,12 @@ def format_summary(s: RunSummary) -> str:
         f"tool_calls: {s.tool_calls}",
         f"errors: {s.errors}",
     ]
+    if s.steers_pending:
+        lines.append(f"steers_pending: {s.steers_pending}")
+    if s.steers_delivered:
+        lines.append(f"steers_delivered: {s.steers_delivered}")
+    if s.steer_note:
+        lines.append(f"steer_note: {s.steer_note}")
     if s.usage:
         u = " ".join(f"{k}={v}" for k, v in sorted(s.usage.items())
                      if isinstance(v, (int, float)))

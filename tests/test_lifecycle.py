@@ -1,6 +1,7 @@
 """End-to-end lifecycle via a fake harness CLI injected through WORKER_BIN_*."""
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,10 @@ def val_after(flag, default=""):
     return args[args.index(flag) + 1] if flag in args else default
 
 sleep = os.environ.get("FAKE_SLEEP") == "1"
+try:
+    sleep_secs = float(os.environ.get("FAKE_SLEEP_SECS") or 60)
+except ValueError:
+    sleep_secs = 60.0
 prompt = ""
 
 if "--prompt-file" in args:  # muse
@@ -81,7 +86,7 @@ else:
     prompt = " ".join(args)
 
 if sleep or "sleep" in prompt.lower():
-    time.sleep(60)
+    time.sleep(sleep_secs)
 sys.exit(0)
 '''
 
@@ -110,7 +115,7 @@ class LifecycleTest(unittest.TestCase):
         self.state_dir = base / "state"
         self._counter = 0
 
-    def cli(self, *args, extra_env=None, timeout=60):
+    def env_for(self, extra_env=None):
         env = dict(os.environ)
         env.update({
             "WORKER_STATE_DIR": str(self.state_dir),
@@ -121,9 +126,14 @@ class LifecycleTest(unittest.TestCase):
             "WORKER_BIN_CODEX": str(self.fake),
         })
         env.pop("FAKE_SLEEP", None)
+        env.pop("FAKE_SLEEP_SECS", None)
         if extra_env:
             env.update(extra_env)
-        return subprocess.run([str(BIN), *args], cwd=str(self.ws), env=env,
+        return env
+
+    def cli(self, *args, extra_env=None, timeout=60):
+        return subprocess.run([str(BIN), *args], cwd=str(self.ws),
+                              env=self.env_for(extra_env),
                               capture_output=True, text=True, timeout=timeout)
 
     def summary_json(self, name):
@@ -274,6 +284,265 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(self.summary_json("lockro")["state"], "ok")
         stop = self.cli("stop", "lock1")
         self.assertEqual(stop.returncode, 0, stop.stderr + stop.stdout)
+
+
+    # --- WP3: between-round steer drain ---------------------------------
+    def rd_of(self, name):
+        return self.state_dir / "runs" / name
+
+    def steer_ok(self, name, text):
+        r = self.cli("steer", name, text)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return r
+
+    def steer_log(self, name):
+        p = self.rd_of(name) / "steers.jsonl"
+        if not p.is_file():
+            return []
+        return [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+
+    def events_of(self, name, rnd):
+        p = self.rd_of(name) / f"run-{rnd:02d}.events.jsonl"
+        if not p.is_file():
+            return []
+        return [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+
+    def test_wp3_drain_multiple_steers_in_order_before_verify(self):
+        r = self.cli("run", "-d", "-H", "muse", "--name", "drain1",
+                     "-v", "true", "please sleep now",
+                     extra_env={"FAKE_SLEEP_SECS": "4"})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.addCleanup(self.cleanup_run, "drain1")
+        self.assertTrue(self.wait_running("drain1"))
+        self.steer_ok("drain1", "first steer text")
+        self.steer_ok("drain1", "second steer text")
+        w = self.cli("wait", "drain1", "--poll", "0.2")
+        self.assertEqual(w.returncode, 0, w.stderr + w.stdout)
+        s = self.summary_json("drain1")
+        self.assertEqual(s["state"], "ok")
+        self.assertEqual(s["round"], 2)
+        self.assertEqual(s["steers_delivered"], 2)
+        self.assertEqual(s["steers_pending"], 0)
+        self.assertEqual(s["verify_rc"], 0)  # verify ran after round 2
+        rd = self.rd_of("drain1")
+        self.assertEqual((rd / "prompt-02.txt").read_text(),
+                         "first steer text\n\nsecond steer text")
+        self.assertTrue((rd / "run-02.jsonl").is_file())
+        self.assertFalse((rd / "run-03.jsonl").exists())
+        self.assertTrue((rd / "verify.log").is_file())
+        delivered = [x for x in self.steer_log("drain1")
+                     if x["event"] == "delivered"]
+        self.assertEqual([x["seq"] for x in delivered], [1, 2])
+        self.assertEqual([x["round"] for x in delivered], [2, 2])
+        ev1 = [e for e in self.events_of("drain1", 1)
+               if e["kind"] == "steer_queued"]
+        self.assertEqual(len(ev1), 2)
+        ev2 = [e for e in self.events_of("drain1", 2)
+               if e["kind"] == "steer_consumed"]
+        self.assertEqual([e["steer_id"] for e in ev2],
+                         [x["id"] for x in delivered])
+        ps = json.loads(self.cli("ps", "--json").stdout)
+        row = [x for x in ps if x["name"] == "drain1"][0]
+        self.assertEqual(row["pending_steers"], 0)
+        self.assertEqual(row["steers_delivered"], 2)
+
+    def test_wp3_foreground_run_drains_steer(self):
+        proc = subprocess.Popen(
+            [str(BIN), "run", "-H", "muse", "--name", "fg1",
+             "please sleep now"],
+            cwd=str(self.ws),
+            env=self.env_for({"FAKE_SLEEP_SECS": "3"}),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.cleanup_run, "fg1")
+        try:
+            self.assertTrue(self.wait_running("fg1"))
+            self.steer_ok("fg1", "foreground steer text")
+            out, err = proc.communicate(timeout=30)
+        except Exception:
+            proc.kill()
+            raise
+        self.assertEqual(proc.returncode, 0, err + out)
+        s = self.summary_json("fg1")
+        self.assertEqual(s["state"], "ok")
+        self.assertEqual(s["round"], 2)
+        self.assertEqual(s["steers_delivered"], 1)
+        self.assertEqual(
+            (self.rd_of("fg1") / "prompt-02.txt").read_text(),
+            "foreground steer text")
+
+    @unittest.skipUnless(hasattr(signal, "SIGUSR1"), "no SIGUSR1")
+    def test_wp3_wakeup_handler_sets_flag_without_killing(self):
+        from worker_cli import runner as _runner
+
+        control = {}
+        old = _runner.install_wakeup_handler(control)
+        if old is _runner._NO_WAKE:
+            self.skipTest("SIGUSR1 handler unavailable")
+        try:
+            for _ in range(2):  # bad moments: repeated, mid-whatever
+                control.pop("steer_wake", None)
+                os.kill(os.getpid(), signal.SIGUSR1)
+                deadline = time.time() + 2
+                while not control.get("steer_wake") and time.time() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(control.get("steer_wake"))
+        finally:
+            signal.signal(signal.SIGUSR1, old or signal.SIG_DFL)
+        # Signalling ourselves through the public guard stays a no-op.
+        self.assertFalse(_runner.steer.notify_runner(os.getpid()))
+
+    @unittest.skipUnless(hasattr(signal, "SIGUSR1"), "no SIGUSR1")
+    def test_wp3_sigusr1_midround_safe_no_double_drain(self):
+        r = self.cli("run", "-d", "-H", "muse", "--name", "sig1",
+                     "please sleep now",
+                     extra_env={"FAKE_SLEEP_SECS": "4"})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.addCleanup(self.cleanup_run, "sig1")
+        self.assertTrue(self.wait_running("sig1"))
+        meta = json.loads((self.rd_of("sig1") / "meta.json").read_text())
+        pid = meta["pid"]  # _exec supervisor pid
+        self.assertTrue(pid)
+        for _ in range(3):
+            os.kill(pid, signal.SIGUSR1)
+        self.assertEqual(self.summary_json("sig1")["state"], "running")
+        self.steer_ok("sig1", "wake up and finish")
+        os.kill(pid, signal.SIGUSR1)
+        w = self.cli("wait", "sig1", "--poll", "0.2")
+        self.assertEqual(w.returncode, 0, w.stderr + w.stdout)
+        s = self.summary_json("sig1")
+        self.assertEqual(s["state"], "ok")
+        self.assertEqual(s["round"], 2)
+        self.assertEqual(s["steers_delivered"], 1)
+        self.assertFalse((self.rd_of("sig1") / "prompt-03.txt").exists())
+        delivered = [x for x in self.steer_log("sig1")
+                     if x["event"] == "delivered"]
+        self.assertEqual(len(delivered), 1)
+
+    def test_wp3_stop_cancels_pending_steers(self):
+        r = self.cli("run", "-d", "-H", "muse", "--name", "stop1",
+                     "please sleep now",
+                     extra_env={"FAKE_SLEEP_SECS": "60"})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.addCleanup(self.cleanup_run, "stop1")
+        self.assertTrue(self.wait_running("stop1"))
+        self.steer_ok("stop1", "never delivered one")
+        self.steer_ok("stop1", "never delivered two")
+        t0 = time.time()
+        s = self.cli("stop", "stop1")
+        self.assertLess(time.time() - t0, 5)
+        self.assertEqual(s.returncode, 0, s.stderr + s.stdout)
+        summ = self.summary_json("stop1")
+        self.assertEqual(summ["state"], "stopped")
+        self.assertEqual(summ["steers_pending"], 0)
+        self.assertEqual(summ["steers_delivered"], 0)
+        cancelled = [x for x in self.steer_log("stop1")
+                     if x["event"] == "cancelled"]
+        self.assertEqual(len(cancelled), 2)
+        self.assertTrue(all(x["detail"] == "run_stopped" for x in cancelled))
+        pending = self.rd_of("stop1") / "inbox" / "pending"
+        self.assertEqual(list(pending.glob("*.json")), [])
+        ev = [e for e in self.events_of("stop1", 1)
+              if e["kind"] == "steer_cancelled"]
+        self.assertEqual(len(ev), 2)
+        done = json.loads((self.rd_of("stop1") / "done.json").read_text())
+        self.assertEqual(done["steers_cancelled"], 2)
+
+    def test_wp3_timeout_spans_steered_rounds(self):
+        t0 = time.time()
+        r = self.cli("run", "-d", "-H", "muse", "--name", "tspan",
+                     "-t", "3", "please sleep now",
+                     extra_env={"FAKE_SLEEP_SECS": "2"})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.addCleanup(self.cleanup_run, "tspan")
+        self.assertTrue(self.wait_running("tspan"))
+        # Round 2's prompt also sleeps; a per-round timeout reset would
+        # let it finish ok, the global budget must kill it instead.
+        self.steer_ok("tspan", "sleep again in round two")
+        w = self.cli("wait", "tspan", "--poll", "0.2")
+        elapsed = time.time() - t0
+        self.assertNotEqual(w.returncode, 0, w.stderr + w.stdout)
+        self.assertLess(elapsed, 8)
+        s = self.summary_json("tspan")
+        self.assertEqual(s["state"], "timeout")
+        self.assertEqual(s["round"], 2)
+        self.assertEqual(s["steers_delivered"], 1)
+        self.assertTrue((self.rd_of("tspan") / "prompt-02.txt").is_file())
+
+    def test_wp3_mid_turn_harness_stays_queued(self):
+        r = self.cli("run", "-d", "-H", "deepseek", "--name", "mid1",
+                     "please sleep now",
+                     extra_env={"FAKE_SLEEP_SECS": "2"})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.addCleanup(self.cleanup_run, "mid1")
+        self.assertTrue(self.wait_running("mid1"))
+        sr = self.steer_ok("mid1", "mid turn please")
+        self.assertIn("mode=mid_turn", sr.stdout)
+        w = self.cli("wait", "mid1", "--poll", "0.2")
+        self.assertEqual(w.returncode, 0, w.stderr + w.stdout)
+        s = self.summary_json("mid1")
+        self.assertEqual(s["state"], "ok")
+        self.assertEqual(s["round"], 1)  # no extra round was spawned
+        self.assertEqual(s["steers_pending"], 1)
+        self.assertEqual(s["steers_delivered"], 0)
+        self.assertIn("mid_turn", s["steer_note"])
+        rd = self.rd_of("mid1")
+        self.assertFalse((rd / "prompt-02.txt").exists())
+        pending = rd / "inbox" / "pending"
+        self.assertEqual(len(list(pending.glob("*.json"))), 1)
+        delivered = [x for x in self.steer_log("mid1")
+                     if x["event"] == "delivered"]
+        self.assertEqual(delivered, [])
+
+    def test_wp3_auto_round_cap_leaves_steers_queued(self):
+        from unittest import mock
+
+        cap_fake = self.state_dir.parent / "cap_fake.py"
+        cap_fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "prompt_file = args[args.index('--prompt-file') + 1]\n"
+            "sid = args[args.index('--session-id') + 1]\n"
+            "prompt = Path(prompt_file).read_text()\n"
+            "print(json.dumps({'stream': {'id': sid},"
+            " 'record_type': 'status'}), flush=True)\n"
+            "print(json.dumps({'record_type': 'event', 'event':"
+            " {'type': 'assistant_message', 'text': 'cap round'}}), flush=True)\n"
+            "if 'enqueue-next' in prompt:\n"
+            f"    sys.path.insert(0, {str(ROOT)!r})\n"
+            "    from worker_cli.steer import enqueue_steer\n"
+            "    enqueue_steer(Path(prompt_file).parent,"
+            " 'again enqueue-next', harness='muse')\n")
+        cap_fake.chmod(0o755)
+        from worker_cli import runner as _runner
+        from worker_cli.models import RunMeta
+
+        meta = RunMeta(name="cap1", harness="muse",
+                       workspace=str(self.ws), state="pending", round=1)
+        env = {"WORKER_STATE_DIR": str(self.state_dir),
+               "WORKER_BIN_MUSE": str(cap_fake),
+               "PYTHONPATH": str(ROOT)}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(_runner, "MAX_AUTO_ROUNDS", 2):
+            done = _runner.execute(meta, prompt="enqueue-next please")
+        self.assertEqual(done["state"], "ok")
+        self.assertEqual(done["round"], 3)
+        self.assertEqual(done["auto_rounds"], 2)
+        self.assertEqual(done["steers_pending"], 1)
+        self.assertIn("cap", done["steer_note"])
+        rd = self.rd_of("cap1")
+        self.assertTrue((rd / "prompt-03.txt").is_file())
+        self.assertFalse((rd / "prompt-04.txt").exists())
+        delivered = [x for x in self.steer_log("cap1")
+                     if x["event"] == "delivered"]
+        self.assertEqual([x["round"] for x in delivered], [2, 3])
+        pending = rd / "inbox" / "pending"
+        self.assertEqual(len(list(pending.glob("*.json"))), 1)
+        s = self.summary_json("cap1")
+        self.assertEqual(s["steers_delivered"], 2)
+        self.assertEqual(s["steers_pending"], 1)
+        self.assertIn("cap", s["steer_note"])
 
 
 if __name__ == "__main__":

@@ -235,7 +235,7 @@ class CodexTest(unittest.TestCase):
         b = self.ad.build("hello", cwd="/tmp/ws")
         self.assertEqual(b.argv[1], "exec")
         self.assertIn("--json", b.argv)
-        self.assertIn("--full-auto", b.argv)
+        self.assertIn("--approve-for-me", b.argv)
         self.assertTrue(has_pair(b.argv, "-C", "/tmp/ws"))
         self.assertEqual(b.argv[-1], "-")
         self.assertEqual(b.prompt_via, "stdin")
@@ -257,12 +257,12 @@ class CodexTest(unittest.TestCase):
     def test_readonly(self):
         b = self.ad.build("x", readonly=True, cwd=".")
         self.assertTrue(has_pair(b.argv, "-s", "read-only"))
-        self.assertNotIn("--full-auto", b.argv)
+        self.assertNotIn("--approve-for-me", b.argv)
 
     def test_resume(self):
         b = self.ad.build("x", cwd=".", resume_session_id="thr-7")
         self.assertEqual(b.argv[1:4], ["exec", "resume", "thr-7"])
-        self.assertIn("--full-auto", b.argv)
+        self.assertIn("--approve-for-me", b.argv)
         self.assertEqual(b.argv[-1], "-")
 
 

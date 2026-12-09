@@ -1,4 +1,14 @@
-"""Harness adapters: command/env/effort construction for each coding-agent CLI."""
+"""Harness adapters: command/env/effort construction for each coding-agent CLI.
+
+Muse streaming mode (WP5, opt-in): with the environment variable
+``WORKER_MUSE_MSP=1`` set, the Muse adapter builds a ``muse serve``
+(MSP stdio) command instead of the default ``muse exec`` one-shot, and
+reports mid-turn steering (``mid_turn`` / ``msp_stdio`` / ack / ``rich``).
+The choice is persisted per run in ``meta.steer_transport`` at start time,
+so ``resume``/``steer``/``ps`` stay consistent in later processes. With
+the variable unset (the default), Muse behaviour is exactly ``muse exec``
+with honest ``between_round`` capability flags.
+"""
 from __future__ import annotations
 
 import os
@@ -8,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .models import ALL_EFFORTS, canonical_harness, normalize_effort
+from .transports import uuid7
 
 WORKER_OVERRIDE = (
     "USER OVERRIDE: You are running as a direct headless worker, NOT an "
@@ -18,6 +29,13 @@ WORKER_OVERRIDE = (
 # Backwards-compatible alias.
 AGY_OVERRIDE = WORKER_OVERRIDE
 MUSE_HEALTH_URL = "http://127.0.0.1:18421/healthz"
+MUSE_MSP_ENV = "WORKER_MUSE_MSP"  # opt-in switch for muse serve MSP (WP5)
+
+
+def muse_msp_enabled() -> bool:
+    """True when WORKER_MUSE_MSP is set to a truthy value (default off)."""
+    return os.environ.get(MUSE_MSP_ENV, "").strip().lower() in (
+        "1", "true", "yes", "on")
 
 
 @dataclass
@@ -29,6 +47,10 @@ class BuiltCommand:
     provider: str | None = None
     model: str | None = None
     prompt_prefix: str | None = None
+    # WP4/WP5: which runner loop drives this command. Default keeps the
+    # one-shot batch behaviour for every existing adapter.
+    transport: str = "next_round_resume"
+    approval_mode: str | None = None  # MSP wire approval mode (muse serve)
 
 
 def with_worker_override(prompt) -> str:
@@ -59,6 +81,12 @@ class HarnessAdapter:
     default_provider: str | None = None
     default_effort: str | None = None
     supported_efforts = ALL_EFFORTS
+    # WP2 capability flags (spec B). Conservative defaults: unverified
+    # mid-run input is reported as between_round, never overclaimed.
+    steer_capability: str = "between_round"
+    steer_transport: str = "next_round_resume"
+    supports_steer_ack: bool = False
+    live_event_fidelity: str = "terse"
 
     def found_binary(self) -> str | None:
         for var in self.binary_env_vars:
@@ -107,6 +135,12 @@ class ClaudeAdapter(HarnessAdapter):
     name = "claude"
     binary_name = "claude"
     binary_env_vars = ("WORKER_BIN_CLAUDE",)
+    # stream-json stdin exists, but mid-turn vs between-turn absorption
+    # timing is unverified locally (spec B): do not claim more.
+    steer_capability = "between_round"
+    steer_transport = "next_round_resume"
+    supports_steer_ack = False
+    live_event_fidelity = "rich"
     default_model = None
     _MAP = {"none": None, "minimal": "low", "low": "low", "medium": "medium",
             "high": "high", "xhigh": "xhigh", "max": "max", "ultra": "max"}
@@ -138,6 +172,12 @@ class AgyAdapter(HarnessAdapter):
     name = "agy"
     binary_name = "agy"
     binary_env_vars = ("WORKER_BIN_AGY",)
+    # Verified between-turn via --input-format stream-json (spec B);
+    # no echo/ack verified, so supports_steer_ack stays False.
+    steer_capability = "between_turn"
+    steer_transport = "agy_stream_json"
+    supports_steer_ack = False
+    live_event_fidelity = "coarse"
     default_model = "gemini-4-neon"
     _MAP = {"none": "none", "minimal": "low", "low": "low", "medium": "medium",
             "high": "high", "xhigh": "xhigh", "max": "max", "ultra": "max"}
@@ -165,6 +205,12 @@ class MuseAdapter(HarnessAdapter):
     name = "muse"
     binary_name = "muse"
     binary_env_vars = ("WORKER_BIN_MUSE",)
+    # Default exec mode: muse exec has no stdin steering. Opt-in MSP
+    # serve mode (WORKER_MUSE_MSP=1) reports mid_turn via effective_*.
+    steer_capability = "between_round"
+    steer_transport = "next_round_resume"
+    supports_steer_ack = False
+    live_event_fidelity = "terse"
     default_model = "muse-ember-1.1-free"
     default_effort = "max"
 
@@ -185,9 +231,31 @@ class MuseAdapter(HarnessAdapter):
         except Exception:
             return False, f"muse server unreachable ({MUSE_HEALTH_URL})", found
 
+    # WP5 streaming mode: class flags above describe the default exec
+    # mode; these effective_* helpers report the MSP values when the
+    # opt-in is active (env var, or an explicit stream_mode=True).
+    def _streaming(self, stream_mode=None) -> bool:
+        return muse_msp_enabled() if stream_mode is None else bool(stream_mode)
+
+    def effective_steer_capability(self, stream_mode=None) -> str:
+        return "mid_turn" if self._streaming(stream_mode) else self.steer_capability
+
+    def effective_steer_transport(self, stream_mode=None) -> str:
+        return "msp_stdio" if self._streaming(stream_mode) else self.steer_transport
+
+    def effective_supports_steer_ack(self, stream_mode=None) -> bool:
+        return True if self._streaming(stream_mode) else self.supports_steer_ack
+
+    def effective_live_event_fidelity(self, stream_mode=None) -> str:
+        return "rich" if self._streaming(stream_mode) else self.live_event_fidelity
+
     def build(self, prompt, model=None, effort=None, readonly=False, cwd=".",
               run_dir=None, resume_session_id=None, provider=None,
-              prompt_path=None):
+              prompt_path=None, stream_mode=None):
+        if self._streaming(stream_mode):
+            return self._build_serve(
+                model=model, readonly=readonly, cwd=cwd,
+                resume_session_id=resume_session_id, provider=provider)
         session_id = resume_session_id or str(uuid.uuid4())
         if not prompt_path:
             prompt_path = str(Path(run_dir) / "prompt.txt") if run_dir else "prompt.txt"
@@ -208,9 +276,44 @@ class MuseAdapter(HarnessAdapter):
         return BuiltCommand(argv=argv, session_id=session_id,
                             prompt_via="file", model=m)
 
+    def _build_serve(self, model=None, readonly=False, cwd=".",
+                     resume_session_id=None, provider=None):
+        # Headless-safe approval default (spec F1): `muse serve` has no
+        # approval CLI flag; the mode is selected on the wire in
+        # session/start. A worker run has no interactive approver, so a
+        # writable run mirrors `muse exec --yolo` with "allowAll" (and a
+        # --disable-sandbox host). A readonly run fails closed instead:
+        # "denyUnmatched" on the wire plus the host's --disable-write /
+        # --disable-shell flags, matching exec readonly posture.
+        # --disable-request-user-input keeps the agent from parking on a
+        # user-input request nobody can answer. Sessions stay durable
+        # (no --no-session-log) so `worker resume` can reattach by id;
+        # session/start requires UUIDv7 ids, hence uuid7() here.
+        session_id = resume_session_id or uuid7()
+        m = self.resolve_model(model)
+        argv = [self.binary_path(), "serve", "--disable-request-user-input"]
+        if provider:
+            argv += ["--provider", provider]
+        if m and provider != "echo":
+            argv += ["--model", m]
+        if readonly:
+            argv += ["--trust-workspace", "--disable-write", "--disable-shell"]
+            approval_mode = "denyUnmatched"
+        else:
+            argv += ["--disable-sandbox"]
+            approval_mode = "allowAll"
+        return BuiltCommand(
+            argv=argv, session_id=session_id, prompt_via="msp",
+            provider=provider, model=(m if provider != "echo" else None),
+            transport="msp_stdio", approval_mode=approval_mode)
+
 
 class DeepSeekAdapter(HarnessAdapter):
     name = "deepseek"
+    steer_capability = "mid_turn"
+    steer_transport = "pi_rpc"
+    supports_steer_ack = True
+    live_event_fidelity = "rich"
     aliases = ("pi",)
     binary_name = "pi"
     binary_env_vars = ("WORKER_BIN_PI", "WORKER_BIN_DEEPSEEK")
@@ -282,6 +385,11 @@ class CodexAdapter(HarnessAdapter):
     name = "codex"
     binary_name = "codex"
     binary_env_vars = ("WORKER_BIN_CODEX",)
+    # codex exec has no streaming stdin; app-server is WP6 (spec B).
+    steer_capability = "between_round"
+    steer_transport = "next_round_resume"
+    supports_steer_ack = False
+    live_event_fidelity = "coarse"
     default_model = None
     _MAP = {"none": None, "minimal": "minimal", "low": "low", "medium": "medium",
             "high": "high", "xhigh": "xhigh", "max": "max", "ultra": "max"}
@@ -302,7 +410,7 @@ class CodexAdapter(HarnessAdapter):
         if readonly:
             argv += ["-s", "read-only"]
         else:
-            argv += ["--full-auto"]
+            argv += ["--approve-for-me"]
         if not resume_session_id:
             argv += ["-C", str(cwd)]
         if m:

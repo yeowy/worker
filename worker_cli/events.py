@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import time
+from pathlib import Path
 
 from .models import NormalizedEvent, canonical_harness
 
@@ -167,6 +170,12 @@ def _candidates(obj):
 
 
 def _parse_muse(obj):
+    # WP5: MSP lines tee'd from `muse serve` share the transports mapper
+    # so summaries over the raw log match the live events stream.
+    if isinstance(obj.get("method"), str) or isinstance(
+            (obj.get("result") or {}).get("session"), dict):
+        from .transports import msp_line_to_events
+        return msp_line_to_events(obj)
     out = []
     sid = None
     stream = obj.get("stream") if isinstance(obj.get("stream"), dict) else {}
@@ -433,8 +442,145 @@ def format_event(e) -> str | None:
         return f"error{who}: {snippet(e.text)}"
     if e.kind in ("text", "result") and e.text:
         return f"assistant: {snippet(e.text)}"
+    meta = e.meta if isinstance(e.meta, dict) else {}
+    if e.kind == "run_start":
+        return f"run start: {meta.get('name') or e.harness or ''}".rstrip()
+    if e.kind == "turn_start":
+        return "turn start"
+    if e.kind == "turn_end":
+        return "turn end"
+    if e.kind == "heartbeat":
+        return f"heartbeat: {meta.get('elapsed_s', 0)}s"
+    if e.kind == "verify_start":
+        return f"verify start: {meta.get('cmd') or ''}".rstrip()
+    if e.kind == "verify_end":
+        return f"verify end: rc={meta.get('rc')}"
+    if e.kind == "run_end":
+        return f"run end: {meta.get('state') or ''}".rstrip()
+    if e.kind.startswith("steer_"):
+        return f"steer {e.kind[6:]}: {snippet(e.text)}".rstrip()
     return None
 
 
 def format_watch_line(e) -> str | None:
     return format_event(e)
+
+
+class EventWriter:
+    """Append-only writer for run-NN.events.jsonl (spec section D).
+
+    One complete UTF-8 NDJSON line per event, flushed per write. Assigns
+    ts/seq/round/harness when the event does not carry them yet.
+    """
+
+    def __init__(self, path, harness, rnd, append=False):
+        self.path = Path(path)
+        self.harness = harness
+        self.round = int(rnd)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._seq = 0
+        if append and self.path.is_file():
+            try:
+                with open(self.path, "rb") as f:
+                    self._seq = sum(1 for _ in f)
+            except OSError:
+                self._seq = 0
+        self._f = open(self.path, "a" if append else "w", encoding="utf-8")
+        self._closed = False
+
+    def write_event(self, event, raw_offset=None) -> NormalizedEvent:
+        if self._closed:  # reopen so a late lifecycle write never crashes
+            self._f = open(self.path, "a", encoding="utf-8")
+            self._closed = False
+        if event.ts is None:
+            event.ts = time.time()
+        self._seq += 1
+        event.seq = self._seq
+        if event.round is None:
+            event.round = self.round
+        if not event.harness:
+            event.harness = self.harness
+        if raw_offset is not None:
+            event.raw_offset = raw_offset
+        line = json.dumps(event.to_jsonl_dict(), ensure_ascii=False)
+        self._f.write(line + "\n")
+        self._f.flush()
+        return event
+
+    def write_lifecycle(self, kind, text="", meta=None, is_error=False,
+                        steer_id=None, session_id=None, usage=None,
+                        tool_name=None, tool_call_id=None,
+                        raw_offset=None) -> NormalizedEvent:
+        return self.write_event(NormalizedEvent(
+            kind, text=text, tool_name=tool_name, is_error=is_error,
+            session_id=session_id, usage=usage, tool_call_id=tool_call_id,
+            steer_id=steer_id, meta=meta), raw_offset=raw_offset)
+
+    def write_heartbeat(self, elapsed_s, stdout_bytes, stderr_bytes,
+                        raw_lines) -> NormalizedEvent:
+        return self.write_lifecycle("heartbeat", meta={
+            "elapsed_s": elapsed_s, "stdout_bytes": stdout_bytes,
+            "stderr_bytes": stderr_bytes, "raw_lines": raw_lines})
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._f.flush()
+            try:
+                os.fsync(self._f.fileno())
+            except OSError:
+                pass
+        except (OSError, ValueError):
+            pass
+        try:
+            self._f.close()
+        except OSError:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def read_events_file(path, offset=0):
+    """Incrementally read complete lines of an events.jsonl file.
+
+    Returns (events, new_offset). Absent file -> ([], 0). An offset past
+    EOF (rotated/truncated file) resets to 0. A trailing partial line is
+    not consumed: new_offset stays at its start for the next call.
+    Malformed complete lines are skipped but consumed.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return [], 0
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return [], 0
+    if offset is None or offset < 0 or offset > size:
+        offset = 0
+    try:
+        with open(p, "rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        return [], offset
+    if not data:
+        return [], offset
+    complete = data.split(b"\n")[:-1]  # last piece is partial (or b"")
+    consumed = sum(len(line) + 1 for line in complete)
+    events = []
+    for raw in complete:
+        try:
+            obj = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if not isinstance(obj, dict) or not obj.get("kind"):
+            continue
+        events.append(NormalizedEvent.from_jsonl_dict(obj))
+    return events, offset + consumed
