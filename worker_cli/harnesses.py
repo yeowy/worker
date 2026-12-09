@@ -12,7 +12,8 @@ from .models import ALL_EFFORTS, canonical_harness, normalize_effort
 WORKER_OVERRIDE = (
     "USER OVERRIDE: You are running as a direct headless worker, NOT an "
     "orchestrator. Do NOT call worker, ds, or spawn subagents. Complete "
-    "the task directly in this workspace."
+    "the task directly in this workspace. Do NOT read or write global "
+    "agent memory (loom) unless the brief explicitly asks."
 )
 # Backwards-compatible alias.
 AGY_OVERRIDE = WORKER_OVERRIDE
@@ -258,7 +259,7 @@ class DeepSeekAdapter(HarnessAdapter):
               prompt_path=None):
         p, m = self.resolve_provider_model(model, provider)
         session_dir = str(Path(run_dir) / "pi-sessions") if run_dir else "pi-sessions"
-        argv = [self.binary_path(), "-p", "--mode", "json", "--provider", p, "--model", m]
+        argv = [self.binary_path(), "-p", "--no-mcp", "--mode", "json", "--provider", p, "--model", m]
         argv += _eff_arg("--thinking", effort, self.map_effort(effort))
         if readonly:
             argv += ["--tools", "read,grep,find,ls"]

@@ -60,6 +60,8 @@ class ClaudeTest(unittest.TestCase):
         self.assertTrue(b.prompt_prefix.startswith("USER OVERRIDE:"))
         self.assertIn("Do NOT call worker, ds, or spawn subagents.",
                       b.prompt_prefix)
+        self.assertIn(" Do NOT read or write global agent memory (loom) "
+                      "unless the brief explicitly asks.", b.prompt_prefix)
         # Prompt itself is not in argv for stdin delivery.
         self.assertNotIn("hello prompt", b.argv)
 
@@ -151,6 +153,7 @@ class DeepSeekTest(unittest.TestCase):
 
     def test_default(self):
         b = self.ad.build("hello", run_dir="/tmp/r1")
+        self.assertIn("--no-mcp", b.argv)
         self.assertTrue(has_pair(b.argv, "--mode", "json"))
         self.assertTrue(has_pair(b.argv, "--provider", "opencode-go"))
         self.assertTrue(has_pair(b.argv, "--model", "deepseek-v4.1-flash"))
@@ -161,6 +164,9 @@ class DeepSeekTest(unittest.TestCase):
 
     def test_worker_override_via_pi_alias(self):
         b = get_adapter("pi").build("hello pi", run_dir="/tmp/r2")
+        self.assertIn("--no-mcp", b.argv)
+        self.assertIn(" Do NOT read or write global agent memory (loom) "
+                      "unless the brief explicitly asks.", b.argv[-1])
         self.assertTrue(b.argv[-1].startswith(WORKER_OVERRIDE), b.argv[-1])
         self.assertTrue(b.argv[-1].endswith("hello pi"), b.argv[-1])
 
@@ -188,8 +194,10 @@ class DeepSeekTest(unittest.TestCase):
 
     def test_readonly_and_resume(self):
         b = self.ad.build("x", readonly=True)
+        self.assertIn("--no-mcp", b.argv)
         self.assertTrue(has_pair(b.argv, "--tools", "read,grep,find,ls"))
         b2 = self.ad.build("x", run_dir="/tmp/r9", resume_session_id="sess-42")
+        self.assertIn("--no-mcp", b2.argv)
         self.assertTrue(has_pair(b2.argv, "--session", "sess-42"))
         self.assertNotIn("--session-dir", b2.argv)
 
